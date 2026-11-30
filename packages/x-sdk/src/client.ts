@@ -9,6 +9,12 @@ export interface XClientHooks {
   onUsage?(usage: UsageEvent): Promise<void>;
   refreshToken?(): Promise<string>;
 }
+/** Long posts: X returns a shortened `text` and the full body in note_tweet.text. */
+export function withFullText<T extends { text: string; note_tweet?: { text?: string } }>(tweet: T): T {
+  const full = tweet.note_tweet?.text;
+  return typeof full === 'string' && full.length > 0 ? { ...tweet, text: full } : tweet;
+}
+
 export class XClient {
   private config: XClientConfig;
   private readonly baseUrl = 'https://api.x.com/2';
@@ -86,13 +92,16 @@ export class XClient {
   }
 
   async getUserTweets(userId: string, maxResults = 100, paginationToken?: string): Promise<XApiResponse<XTweetWithMetrics[]>> {
+    // note_tweet: long posts (>280) come back with `text` cut short and the
+    // full body in note_tweet.text — swap it in so callers see the whole post.
     const params = new URLSearchParams({
-      'tweet.fields': 'author_id,created_at,public_metrics,referenced_tweets',
+      'tweet.fields': 'author_id,created_at,public_metrics,referenced_tweets,note_tweet',
       expansions: 'referenced_tweets.id',
       max_results: String(maxResults),
     });
     if (paginationToken) params.set('pagination_token', paginationToken);
-    return this.get<XApiResponse<XTweetWithMetrics[]>>(`/users/${userId}/tweets?${params}`);
+    const res = await this.get<XApiResponse<XTweetWithMetrics[]>>(`/users/${userId}/tweets?${params}`);
+    return Array.isArray(res.data) ? { ...res, data: res.data.map(withFullText) } : res;
   }
 
   async getUserMentions(userId: string, paginationToken?: string): Promise<XApiResponse<XTweetWithMetrics[]>> {
@@ -116,6 +125,14 @@ export class XClient {
     const params = new URLSearchParams({ 'user.fields': 'profile_image_url,public_metrics' });
     if (paginationToken) params.set('pagination_token', paginationToken);
     return this.get<XApiResponse<XUser[]>>(`/tweets/${tweetId}/retweeted_by?${params}`);
+  }
+
+  async searchClaimReplies(query:string, options:{sinceId?:string;nextToken?:string;startTime?:string}={}) {
+    const params=new URLSearchParams({query,max_results:'100','tweet.fields':'created_at,author_id,conversation_id,referenced_tweets,entities','user.fields':'username,created_at,protected,public_metrics','expansions':'author_id'});
+    if(options.sinceId)params.set('since_id',options.sinceId);
+    if(options.nextToken)params.set('next_token',options.nextToken);
+    if(options.startTime)params.set('start_time',options.startTime);
+    return this.get<{data?:Array<{id:string;text:string;author_id:string;created_at:string;conversation_id?:string;referenced_tweets?:Array<{type:string;id:string}>;entities?:{urls?:Array<{url?:string;expanded_url?:string}>;mentions?:Array<{username:string}>}}>;includes?:{users?:Array<{id:string;username:string;created_at?:string;protected?:boolean;public_metrics?:{followers_count?:number}}>};meta?:{next_token?:string}}>(`/tweets/search/recent?${params}`);
   }
 
   async searchRecentTweets(query: string, sinceId?: string, paginationToken?: string, maxResults = 100): Promise<XApiResponse<XTweetSearchResult[]>> {
@@ -166,7 +183,12 @@ export class XClient {
     if (target.origin !== 'https://api.x.com' || !target.pathname.startsWith('/2/')) throw new Error('Untrusted X API URL');
     const meta = {endpoint:target.pathname.slice(2),method:init.method ?? 'GET'};
     await this.hooks.beforeRequest?.(meta);
-    const response = await fetch(url,{...init,headers,redirect:'error',signal:AbortSignal.timeout(30000)});
+    // Workers の fetch は redirect:'error' を受け付けない（例外になる）。'manual' で受け、
+    // 3xx は追わずに拒否する（認証ヘッダを別ホストへ送らないため）。
+    const response = await fetch(url,{...init,headers,redirect:'manual',signal:AbortSignal.timeout(30000)});
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      throw new Error(`Unexpected redirect from X API (${response.status})`);
+    }
     if (response.ok) await this.hooks.onUsage?.({...meta,data:{}});
     return response;
   }
