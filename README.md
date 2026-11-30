@@ -1,18 +1,13 @@
-## v0.6.0 — security / cost / optional Grok
+## アップデート情報
 
-Release notes: [v0.6.0](docs/releases/v0.6.0.md). Maintainers: [release procedure](docs/RELEASING.md).
+- **v0.10.0（2026-10-28）** — 返信キャンペーン向けの外部X観測（External observations）。オーナー接続のXリーダーが収集した原文・投稿者情報を、明示的に有効化したキャンペーンへ渡せる。migration 023（2テーブル追加）。[セットアップとプロトコル](docs/operations/external-observations.md)
+- **v0.10.0 同梱の更新** — 記事の本文をX公式記事の content_state に変換して下書き化、Premium各階層で25,000文字の長文ポストに対応、ダッシュボードUI（承認キュー・投稿キュー・ナビゲーション・記事）を生産版と同期
+- **v0.9.0 / v0.7.x** — X-to-LINEキャンペーンの改善・サマリーとコスト管理、LINE先行キャンペーン（合言葉ゲート: LINEで本人確認して個人用合言葉を発行し、Xの投稿者から照合。X ID入力は不要）。[移行ガイド](docs/operations/line-first-gates.md)
+- 更新は必ず[リリースノート](docs/releases/)と移行ガイドを先に読み、DB migration・GATE_CLAIMS（Durable Object）バインディングなどの要件を確認してから行ってください。既存データベースへの再適用や fresh baseline の上書きはしないでください。
 
-This is a GitHub source release. npm publishing is separate; `npx create-x-harness@latest` may still use the preceding npm release. For v0.6.0, build the CLI from the tagged checkout:
+Release notes: [v0.10.0](docs/releases/v0.10.0.md). Maintainers: [release procedure](docs/RELEASING.md).
 
-```sh
-git clone --branch v0.6.0 https://github.com/Shudesu/x-harness-oss.git
-cd x-harness-oss
-pnpm install --frozen-lockfile
-pnpm --filter create-x-harness build
-node packages/create-x-harness/dist/index.js --repo-dir .
-```
-
-The source installer builds and configures the MCP server from this same checkout. Run setup only for a new environment; existing installations must follow the migration guide first.
+This is a GitHub source release. npm publishing is separate; `npx create-x-harness@latest` may still use the preceding npm release.
 
 
 Read [the upgrade and validation guide](docs/operations/audit-20261026.md) before deploying over an existing database. Fresh installations use `packages/db/bootstrap`; historical installations must audit their actual schema before applying migration 019. Do not reapply historical ALTER migrations or run the fresh baseline on a populated database.
@@ -61,7 +56,7 @@ X Harnessの製品名、開発者、運営法人、公開コード、研究資�
 ## 機能
 
 - **エンゲージメントゲート** — リプライ + いいね/リポスト/フォロー条件でLINE連携・verify API
-- **キャンペーンウィザード** — 投稿→条件→LINE連携→プレビューの4ステップで一括設定
+- **LINE先行キャンペーン** — 合言葉による参加確認、先着・抽選・参加賞を設定
 - **投稿管理** — テキスト・画像・動画投稿、スレッド作成、スケジュール投稿
 - **リプライ管理** — 受信リプライの確認、ワンクリックいいね/リポスト、返信、自分のリプライ表示
 - **引用ツイート** — 引用RT自動検出、DB永続化、引用RTで返しアクション
@@ -373,23 +368,9 @@ X API Pay-Per-Use プラン推奨。リプライトリガーアーキテクチ�
 
 ## L Harness 連携
 
-X Harness はクロスプラットフォームキャンペーンのための verify API を提供:
+新規キャンペーンは `POST /api/campaigns` の `mode: line_first` を使います。LINEで認証した参加者へ専用の合言葉を発行し、X投稿の `author_id` を検証して結果をLINEへ返します。共有キーによる署名、再送・重複排除、アカウントの固定が必須です。参加者にXのIDを自己申告させる旧フォームは新規利用しません。
 
-```
-GET /api/engagement-gates/:id/verify?username=johndoe
-
-{
-  "eligible": true,
-  "conditions": {
-    "reply": true,
-    "like": true,
-    "repost": true,
-    "follow": true
-  }
-}
-```
-
-キャンペーンウィザードを使えば、L Harness のフォーム作成・リンク生成まで自動化されます。
+[LINE連携の設定・移行ガイド](docs/operations/line-first-gates.md)を参照してください。
 
 ## ライセンス
 

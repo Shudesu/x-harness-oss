@@ -1,6 +1,6 @@
 {
   "name": "web",
-  "version": "0.6.0",
+  "version": "0.10.0",
   "private": true,
   "scripts": {
     "dev": "next dev -p 3002",
@@ -9,12 +9,13 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@cloudflare/kumo": "2.12.0",
+    "@cloudflare/kumo": "2.15.0",
     "@phosphor-icons/react": "^2.1.10",
     "echarts": "^6.0.0",
     "next": "^15.5.28",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
+    "twitter-text": "3.1.0",
     "zod": "^4.6.7",
     "@x-harness/shared": "workspace:*"
   },
@@ -22,7 +23,7 @@
     "@tailwindcss/postcss": "^4.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
-    "tailwindcss": "^4.0.0",
+    "tailwindcss": "^4.3.3",
     "typescript": "^5.9.3"
   }
 }

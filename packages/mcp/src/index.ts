@@ -8,7 +8,7 @@ import { postToolDefs } from './tools/posts.js';
 import { engagementToolDefs } from './tools/engagement.js';
 import { userToolDefs } from './tools/users.js';
 import { dmToolDefs } from './tools/dm.js';
-import { gateToolDefs } from './tools/gates.js';
+import { gateToolDefs, externalSourceToolDefs } from './tools/gates.js';
 import { stepToolDefs } from './tools/steps.js';
 import { analyticsToolDefs } from './tools/analytics.js';
 import { staffToolDefs } from './tools/staff.js';
@@ -33,6 +33,7 @@ const allTools = [
   ...userToolDefs,
   ...dmToolDefs,
   ...gateToolDefs,
+  ...externalSourceToolDefs,
   ...stepToolDefs,
   ...analyticsToolDefs,
   ...staffToolDefs,
@@ -175,6 +176,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           ...(a.expiresAfterHours !== undefined ? { expiresAfterHours: a.expiresAfterHours } : {}),
         });
         break;
+      case 'external_gate_sources':
+        result=await client.get('/api/integrations/agent-source/gates');break;
+      case 'external_gate_scan_start':
+        if(!/^[a-zA-Z0-9_-]{1,128}$/.test(a.gateId??''))throw new Error('invalid_gate');
+        result=await client.post(`/api/integrations/agent-source/${a.gateId}/scan`,{});break;
+      case 'external_gate_page_import': {
+        if(!/^[a-zA-Z0-9_-]{1,128}$/.test(a.gateId??''))throw new Error('invalid_gate');
+        const {gateId,...page}=a;result=await client.post(`/api/integrations/agent-source/${gateId}/page`,page);break;
+      }
       case 'list_engagement_gates':
         result = await client.get('/api/engagement-gates');
         break;
@@ -227,29 +237,32 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case 'delete_staff':
         result = await client.del(`/api/staff/${encodeURIComponent(a.id)}`);
         break;
-      case 'create_campaign': {
-        const conditions = a.conditions ?? {};
-        const gatePayload: Record<string, any> = {
-          xAccountId: a.xAccountId,
-          postId: a.postId,
-          triggerType: 'reply',
-          actionType: 'verify_only',
-          template: '',
-          ...(conditions.requireLike !== undefined ? { requireLike: conditions.requireLike } : {}),
-          ...(conditions.requireRepost !== undefined ? { requireRepost: conditions.requireRepost } : {}),
-          ...(a.lineHarnessUrl ? { lineHarnessUrl: a.lineHarnessUrl } : {}),
-          ...(a.lineHarnessApiKey ? { lineHarnessApiKey: a.lineHarnessApiKey } : {}),
-          ...(a.formId ? { formId: a.formId } : {}),
-          ...(a.ref ? { ref: a.ref } : {}),
+      case 'get_campaign_digest':
+        result = await client.get(`/api/campaigns/${encodeURIComponent(a.gateId)}/digest`);
+        break;
+      case 'get_campaign_status':
+        result = await client.get(`/api/campaigns/${encodeURIComponent(a.gateId)}/status`);
+        break;
+      case 'get_cost_forecast': {
+        const forecast = await client.get('/api/usage/spend');
+        const query = new URLSearchParams();
+        for (const k of ['tier', 'expectedReplies', 'quota', 'verifyFollow', 'days'])
+          if (a[k] !== undefined) query.set(k, String(a[k]));
+        result = {
+          forecast,
+          ...(query.size ? { estimate: await client.get('/api/campaigns/estimate?' + query) } : {}),
         };
-        const gate = await client.post<{ id: string }>('/api/engagement-gates', gatePayload);
-        const lineBase = (a.lineHarnessUrl || process.env.LINE_HARNESS_URL || '').replace(/\/$/, '');
-        const campaignLink = a.ref && lineBase
-          ? `${lineBase}/r/${encodeURIComponent(a.ref)}${a.formId ? `?form=${encodeURIComponent(a.formId)}` : ''}`
-          : null;
-        result = { gate, campaignLink };
         break;
       }
+      case 'draft_campaign':
+        result = await client.post('/api/campaigns/draft', a);
+        break;
+      case 'create_campaign':
+        result=await client.post('/api/campaigns',{...a,mode:'line_first'});
+        break;
+      case 'get_gate_funnel':
+        result=await client.get(`/api/engagement-gates/${encodeURIComponent(a.gateId)}/funnel`);
+        break;
       case 'get_usage_summary': {
         const qs = new URLSearchParams();
         if (a.xAccountId) qs.set('xAccountId', a.xAccountId);
