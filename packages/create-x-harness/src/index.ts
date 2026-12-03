@@ -1,10 +1,9 @@
-import { resolve, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { runSetup } from "./commands/setup.js";
 import { ensureRepo } from "./steps/clone-repo.js";
-
-const args = process.argv.slice(2);
+import { parseArgs } from "./lib/args.js";
 
 const HELP_TEXT = `create-x-harness — set up X Harness with one command.
 
@@ -39,42 +38,8 @@ function readPackageVersion(): string {
   }
 }
 
-interface ParsedArgs {
-  command: string;
-  repoDir: string | null;
-  showHelp: boolean;
-  showVersion: boolean;
-  unknownFlag: string | null;
-}
-
-function parseArgs(): ParsedArgs {
-  let command = "setup";
-  let repoDir: string | null = null;
-  let showHelp = false;
-  let showVersion = false;
-  let unknownFlag: string | null = null;
-
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === "--repo-dir" && args[i + 1]) {
-      repoDir = resolve(args[i + 1]);
-      i++;
-    } else if (arg === "-h" || arg === "--help") {
-      showHelp = true;
-    } else if (arg === "-v" || arg === "-V" || arg === "--version") {
-      showVersion = true;
-    } else if (arg.startsWith("-")) {
-      unknownFlag = arg;
-    } else {
-      command = arg;
-    }
-  }
-
-  return { command, repoDir, showHelp, showVersion, unknownFlag };
-}
-
 async function main(): Promise<void> {
-  const parsed = parseArgs();
+  const parsed = parseArgs(process.argv.slice(2));
 
   // Handle --help / --version BEFORE touching the network or filesystem.
   // Cloning ~/.x-harness or running wrangler auth on `--help` is a setup
@@ -87,14 +52,8 @@ async function main(): Promise<void> {
     console.log(readPackageVersion());
     return;
   }
-  if (parsed.unknownFlag) {
-    console.error(`Unknown option: ${parsed.unknownFlag}`);
-    console.error("Run `npx create-x-harness --help` for usage.");
-    process.exit(1);
-  }
-
-  if (parsed.command !== "setup") {
-    console.error(`Unknown command: ${parsed.command}`);
+  if (parsed.error) {
+    console.error(parsed.error);
     console.error("Run `npx create-x-harness --help` for usage.");
     process.exit(1);
   }
