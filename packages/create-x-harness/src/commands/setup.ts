@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import * as p from "@clack/prompts";
 import pc from "picocolors";
 import { readFileSync, writeFileSync, existsSync, unlinkSync } from "node:fs";
@@ -9,8 +10,9 @@ import { createDatabase } from "../steps/database.js";
 import { deployWorker } from "../steps/deploy-worker.js";
 import { deployAdmin } from "../steps/deploy-admin.js";
 import { setSecrets } from "../steps/secrets.js";
-import { lineHarnessIntegration } from "../steps/line-harness.js";
 import { generateMcpConfig } from "../steps/mcp-config.js";
+import { promptScraperSetup, installSkills, printCodexSnippet } from "../steps/scraper-setup.js";
+import { ensurePnpm, runPnpm } from "../lib/pnpm.js";
 import { generateApiKey } from "../lib/crypto.js";
 import { wrangler, setAccountId } from "../lib/wrangler.js";
 import type { SetupState } from "../lib/config.js";
@@ -35,6 +37,7 @@ function saveState(repoDir: string, state: SetupState): void {
   writeFileSync(
     getStatePath(repoDir),
     JSON.stringify(state, null, 2) + "\n",
+    {mode:0o600},
   );
 }
 
@@ -51,6 +54,18 @@ function markDone(state: SetupState, step: string): void {
 export async function runSetup(repoDir: string): Promise<void> {
   p.intro(pc.bgCyan(pc.black(" X Harness セットアップ ")));
 
+  p.log.message(
+    [
+      "X Harness は 3 Step で導入できます。",
+      "",
+      "  Step 1. Cloudflare アカウント設定",
+      "  Step 2. X (Twitter) API 認証情報の取得",
+      "  Step 3. プロジェクト名の入力",
+      "",
+      "残りの作業（D1 作成・Worker / Admin デプロイ等）は自動で行います。",
+    ].join("\n"),
+  );
+
   const state = loadState(repoDir);
 
   if (state.completedSteps.length > 0) {
@@ -59,13 +74,26 @@ export async function runSetup(repoDir: string): Promise<void> {
     );
   }
 
-  // Step 1: Check dependencies
+  // Pre-step: Check dependencies (Node, pnpm, git)
   await checkDeps();
 
-  // Step 2: Authenticate with Cloudflare
+  // ═══ Step 1: Cloudflare アカウント設定 ═══
+  p.log.step("═══ Step 1. Cloudflare アカウント設定 ═══");
+  p.log.message(
+    [
+      "Cloudflare の無料枠で Worker と D1 をホストします。",
+      "アカウントがない場合は事前に作成してください:",
+      "",
+      "https://dash.cloudflare.com/sign-up",
+      "→ メールアドレス・パスワードを登録",
+      "→ メール認証を完了",
+      "",
+      "完了したら下のログイン画面に進みます（ブラウザが自動で開きます）。",
+    ].join("\n"),
+  );
   await ensureAuth();
 
-  // Step 2.5: Get account ID
+  // Step 1.5: Pick Cloudflare account (silent if only one)
   if (!state.accountId) {
     const accountId = await getAccountId();
     state.accountId = accountId;
@@ -75,10 +103,33 @@ export async function runSetup(repoDir: string): Promise<void> {
   // Pin all wrangler commands to this account
   setAccountId(state.accountId);
 
-  // Step 3: Get project name
+  // ═══ Step 2: X API 認証情報 ═══
+  // (Header + sub-steps printed inside promptXCredentials)
+  if (!isDone(state, "credentials")) {
+    const credentials = await promptXCredentials();
+    state.xAccessToken = credentials.xAccessToken;
+    state.xConsumerKey = credentials.xConsumerKey;
+    state.xConsumerSecret = credentials.xConsumerSecret;
+    state.xAccessTokenSecret = credentials.xAccessTokenSecret;
+    state.xUserId = credentials.xUserId;
+    state.xUsername = credentials.xUsername;
+    markDone(state, "credentials");
+    saveState(repoDir, state);
+  } else {
+    p.log.success("X API 認証情報: 入力済み（スキップ）");
+  }
+
+  // ═══ Step 3: プロジェクト名 ═══
   if (!state.projectName) {
+    p.log.step("═══ Step 3. プロジェクト名 ═══");
+    p.log.message(
+      [
+        "Worker と D1 データベースの名前に使われます。",
+        "英小文字・数字・ハイフンのみ使用できます（例: my-x-bot）。",
+      ].join("\n"),
+    );
     const projectName = await p.text({
-      message: "プロジェクト名（Worker と D1 の名前に使われます）",
+      message: "プロジェクト名",
       placeholder: "x-harness",
       defaultValue: "x-harness",
       validate(value) {
@@ -98,22 +149,7 @@ export async function runSetup(repoDir: string): Promise<void> {
     p.log.success(`プロジェクト名: ${state.projectName}`);
   }
 
-  // Step 4: Get X API credentials
-  if (!isDone(state, "credentials")) {
-    const credentials = await promptXCredentials();
-    state.xAccessToken = credentials.xAccessToken;
-    state.xConsumerKey = credentials.xConsumerKey;
-    state.xConsumerSecret = credentials.xConsumerSecret;
-    state.xAccessTokenSecret = credentials.xAccessTokenSecret;
-    state.xUserId = credentials.xUserId;
-    state.xUsername = credentials.xUsername;
-    markDone(state, "credentials");
-    saveState(repoDir, state);
-  } else {
-    p.log.success("X API 認証情報: 入力済み（スキップ）");
-  }
-
-  // Step 5: Generate API key
+  // Generate API key (silent)
   if (!state.apiKey) {
     state.apiKey = generateApiKey();
     saveState(repoDir, state);
@@ -152,7 +188,14 @@ export async function runSetup(repoDir: string): Promise<void> {
 
   // Step 8: Set secrets
   if (!isDone(state, "secrets")) {
+    // Preserve this key in the existing setup state across retries.
+    if (!state.encryptionKey) {
+      const existing=JSON.parse(await wrangler(['secret','list','--name',workerName])) as Array<{name:string}>;
+      if(!existing.some(s=>s.name==='ENCRYPTION_KEY')){state.encryptionKey=randomBytes(32).toString('base64');saveState(repoDir,state);}
+    }
     await setSecrets({
+      encryptionKey:state.encryptionKey,
+      xaiApiKey:process.env.XAI_API_KEY,
       workerName,
       apiKey: state.apiKey!,
       xAccessToken: state.xAccessToken!,
@@ -200,7 +243,13 @@ export async function runSetup(repoDir: string): Promise<void> {
   }
 
   // Step 10: Deploy Admin UI
-  const suffix = state.apiKey!.slice(0, 8);
+  //
+  // CF Pages project names allow only [a-z0-9-] (no underscores) and must
+  // not start/end with `-`. apiKey is `xh_<hex>` so slicing from index 0
+  // would leak the `_` separator. Skip past the `xh_` prefix and take 8
+  // hex chars; sanitize defensively in case apiKey format ever changes.
+  const rawSuffix = state.apiKey!.replace(/^xh_/, "").slice(0, 8);
+  const suffix = rawSuffix.replace(/[^a-z0-9]/gi, "").toLowerCase() || "ui";
   const adminProjectName = `${state.projectName}-admin-${suffix}`;
   if (!isDone(state, "admin")) {
     const { adminUrl } = await deployAdmin({
@@ -209,26 +258,45 @@ export async function runSetup(repoDir: string): Promise<void> {
       projectName: adminProjectName,
     });
     state.adminUrl = adminUrl;
+    await wrangler(['secret','put','ADMIN_ORIGIN','--name',workerName],{input:adminUrl});
     markDone(state, "admin");
     saveState(repoDir, state);
   } else {
     p.log.success(`Admin UI: デプロイ済み（${state.adminUrl}）`);
   }
 
-  // Step 11: Optional LINE Harness integration
-  if (!isDone(state, "lineHarness")) {
-    await lineHarnessIntegration(state);
-    markDone(state, "lineHarness");
-    saveState(repoDir, state);
-  }
-
-  // Step 12: Generate MCP config
-  const addMcp = await p.confirm({
-    message: "MCP 設定を .mcp.json に追加しますか？（Claude Code / Cursor 用）",
+  // Step 11: Update X Developer callback URI (now that we have real URLs)
+  p.log.message(
+    [
+      "■ X Developer Console でコールバック URI を設定してください",
+      "",
+      "→ ユーザ認証設定 → セットアップ → アプリ情報",
+      "",
+      "  コールバックURI / リダイレクトURL（必須）:",
+      `    ${state.workerUrl}/api/x/oauth/callback`,
+      "",
+      "  ウェブサイトURL（必須）:",
+      `    ${state.adminUrl}`,
+      "",
+      "※ これを設定しないと X Harness との OAuth 連携が動作しません。",
+    ].join("\n"),
+  );
+  await p.text({
+    message: "コールバック URI の設定が完了したら Enter を押してください",
+    defaultValue: "done",
   });
-  if (addMcp && !p.isCancel(addMcp)) {
-    generateMcpConfig({ workerUrl: state.workerUrl!, apiKey: state.apiKey! });
-  }
+
+  // Step 11.5: Optional free-scraping setup (twitter-cli cookie auth).
+  // Tokens are intentionally NOT persisted to the setup state file — cookies
+  // must never land in plain JSON on disk beyond .mcp.json itself.
+  const scraperTokens = process.argv.includes('--enable-scraper') ? await promptScraperSetup() : null;
+  installSkills(repoDir);
+
+  // Step 12: Generate MCP config (always)
+  const pnpmRunner = await ensurePnpm();
+  await runPnpm(pnpmRunner, ["--filter", "@x-harness/mcp", "build"], {cwd: repoDir});
+  generateMcpConfig({ workerUrl: state.workerUrl!, apiKey: state.apiKey!, scraperTokens, mcpEntry: join(repoDir,"packages/mcp/dist/index.js") });
+  printCodexSnippet({ workerUrl: state.workerUrl!, apiKey: state.apiKey!, scraperTokens, mcpEntry: join(repoDir,"packages/mcp/dist/index.js") });
 
   // Step 13: Show completion screen
   p.note(
@@ -236,7 +304,7 @@ export async function runSetup(repoDir: string): Promise<void> {
       `${pc.bold("Worker URL:")}`,
       `   ${pc.cyan(state.workerUrl!)}`,
       "",
-      `${pc.bold("Admin URL:")}`,
+      `${pc.bold("Admin URL（こちらが管理画面になります）:")}`,
       `   ${pc.cyan(state.adminUrl!)}`,
       "",
       `${pc.bold("API Key:")}`,

@@ -30,21 +30,35 @@ export interface GateUsage {
   estimatedCost: number;
 }
 
-const COST_PER_REQUEST = 0.0002;
-
 export async function incrementApiUsage(db: D1Database, xAccountId: string, endpoint: string): Promise<void> {
+  return incrementApiUsageBy(db, xAccountId, endpoint, 1);
+}
+
+export async function incrementApiUsageBy(db: D1Database, xAccountId: string, endpoint: string, count: number): Promise<void> {
+  if (count <= 0) return;
   const id = crypto.randomUUID();
   const date = jstNow().slice(0, 10);
   const now = jstNow();
   await db
     .prepare(`
       INSERT INTO api_usage_logs (id, x_account_id, endpoint, request_count, date, created_at)
-      VALUES (?, ?, ?, 1, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT (x_account_id, endpoint, date)
-      DO UPDATE SET request_count = request_count + 1
+      DO UPDATE SET request_count = request_count + excluded.request_count
     `)
-    .bind(id, xAccountId, endpoint, date, now)
+    .bind(id, xAccountId, endpoint, count, date, now)
     .run();
+}
+
+// Total request count for one endpoint on a given JST date (across all accounts).
+// Used to enforce daily caps on public endpoints.
+export async function getEndpointUsageForDate(db: D1Database, endpoint: string, date?: string): Promise<number> {
+  const d = date ?? jstNow().slice(0, 10);
+  const row = await db
+    .prepare('SELECT SUM(request_count) as total FROM api_usage_logs WHERE endpoint = ? AND date = ?')
+    .bind(endpoint, d)
+    .first<{ total: number | null }>();
+  return row?.total ?? 0;
 }
 
 export async function getUsageSummary(
@@ -53,7 +67,8 @@ export async function getUsageSummary(
   startDate?: string,
   endDate?: string,
 ): Promise<UsageSummary> {
-  const conditions: string[] = [];
+  // *_quota rows are internal rate-limit counters, not billable API calls
+  const conditions: string[] = ["endpoint NOT LIKE '%\\_quota' ESCAPE '\\'"];
   const bindings: (string | null)[] = [];
 
   if (xAccountId) {
@@ -77,20 +92,28 @@ export async function getUsageSummary(
 
   const byEndpoint: Array<{ endpoint: string; count: number }> = [];
   let totalRequests = 0;
+  let totalCost = 0;
   for (const row of rows.results) {
     byEndpoint.push({ endpoint: row.endpoint, count: row.total });
     totalRequests += row.total;
+
   }
 
+  const spendConditions=['source = ?']; const spendBinds:unknown[]=['x'];
+  if(xAccountId){spendConditions.push('x_account_id = ?');spendBinds.push(xAccountId);}
+  if(startDate){spendConditions.push('date_utc >= ?');spendBinds.push(startDate);}
+  if(endDate){spendConditions.push('date_utc <= ?');spendBinds.push(endDate);}
+  const spend=await db.prepare(`SELECT COALESCE(SUM(cost_usd),0) AS total FROM api_spend_ledger WHERE ${spendConditions.join(' AND ')}`).bind(...spendBinds).first<{total:number}>();
+  totalCost=spend?.total ?? 0;
   return {
     totalRequests,
-    totalCost: totalRequests * COST_PER_REQUEST,
+    totalCost,
     byEndpoint,
   };
 }
 
 export async function getDailyUsage(db: D1Database, xAccountId?: string, days = 30): Promise<DailyUsage[]> {
-  const conditions: string[] = [`date >= date('now', '-${days} days')`];
+  const conditions: string[] = [`date >= date('now', '-${days} days')`, "endpoint NOT LIKE '%\\_quota' ESCAPE '\\'"];
   const bindings: string[] = [];
 
   if (xAccountId) {
@@ -104,10 +127,12 @@ export async function getDailyUsage(db: D1Database, xAccountId?: string, days = 
     .bind(...bindings)
     .all<{ date: string; total: number }>();
 
+  // Daily breakdown doesn't have per-endpoint granularity, so use
+  // a blended average. This is less accurate but sufficient for the chart.
   return rows.results.map((row) => ({
     date: row.date,
     totalRequests: row.total,
-    totalCost: row.total * COST_PER_REQUEST,
+    totalCost: 0, // No resource-level history exists in legacy counters.
   }));
 }
 
@@ -122,6 +147,6 @@ export async function getUsageByGate(db: D1Database): Promise<GateUsage[]> {
     post_id: row.post_id,
     trigger_type: row.trigger_type,
     api_calls_total: row.api_calls_total,
-    estimatedCost: row.api_calls_total * COST_PER_REQUEST,
+    estimatedCost: 0, // Legacy requests cannot establish billable units.
   }));
 }

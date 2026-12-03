@@ -1,8 +1,8 @@
 import * as p from "@clack/prompts";
-import { writeFileSync, existsSync, readFileSync, unlinkSync } from "node:fs";
+import { writeFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { execa } from "execa";
 import { wrangler } from "../lib/wrangler.js";
+import { ensurePnpm, runPnpm } from "../lib/pnpm.js";
 
 interface DeployWorkerOptions {
   repoDir: string;
@@ -42,16 +42,29 @@ database_name = "${options.d1DatabaseName}"
 database_id = "${options.d1DatabaseId}"
 
 [triggers]
-crons = ["*/5 * * * *"]
+crons = ["* * * * *"]
+
+[[durable_objects.bindings]]
+name = "GATE_CLAIMS"
+class_name = "GateClaimCoordinator"
+
+[[migrations]]
+tag = "gate-claims-v1"
+new_sqlite_classes = ["GateClaimCoordinator"]
+
+[[rules]]
+type = "Data"
+globs = ["**/*.ttf"]
+fallthrough = true
 `;
   writeFileSync(tomlPath, deployToml);
 
   try {
     // Build workspace dependencies that the worker needs
-    await execa(
-      "npx",
+    const pnpmRunner = await ensurePnpm();
+    await runPnpm(
+      pnpmRunner,
       [
-        "pnpm",
         "-r",
         "--filter",
         "./packages/shared",

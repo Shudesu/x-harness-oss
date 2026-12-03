@@ -1,8 +1,8 @@
 import * as p from "@clack/prompts";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { execa } from "execa";
 import { wrangler } from "../lib/wrangler.js";
+import { ensurePnpm, runPnpm, type PnpmRunner } from "../lib/pnpm.js";
 
 interface DeployAdminOptions {
   repoDir: string;
@@ -21,13 +21,25 @@ export async function deployAdmin(
   const webDir = join(options.repoDir, "apps/web");
 
   // Write .env.production with the Worker URL
-  s.start("Admin UI ビルド中...");
+  s.start("Admin UI ビルド準備中...");
   const envContent = `NEXT_PUBLIC_API_URL=${options.workerUrl}\n`;
   writeFileSync(join(webDir, ".env.production"), envContent);
 
-  // Build Next.js (static export -> out/)
+  // Ensure pnpm is available before building (Admin UI uses pnpm workspace).
+  // We do this here rather than in checkDeps so resume flows that skip the
+  // admin step don't require pnpm.
+  let pnpmRunner: PnpmRunner;
   try {
-    await execa("pnpm", ["run", "build"], { cwd: webDir });
+    pnpmRunner = await ensurePnpm();
+  } catch (error: any) {
+    s.stop("Admin UI ビルド失敗");
+    throw error;
+  }
+
+  // Build Next.js (static export -> out/)
+  s.message("Admin UI ビルド中...");
+  try {
+    await runPnpm(pnpmRunner, ["run", "build"], { cwd: webDir });
   } catch (error: any) {
     s.stop("Admin UI ビルド失敗");
     throw new Error(`Admin UI のビルドに失敗しました: ${error.message}`);

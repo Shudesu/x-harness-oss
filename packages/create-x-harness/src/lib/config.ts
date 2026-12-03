@@ -1,4 +1,5 @@
 export interface SetupState {
+  encryptionKey?: string;
   completedSteps: string[];
   accountId?: string;
   projectName?: string;
@@ -13,7 +14,5 @@ export interface SetupState {
   xAccessTokenSecret?: string;
   xUserId?: string;
   xUsername?: string;
-  lineHarnessUrl?: string;
-  lineHarnessApiKey?: string;
   repoDir?: string;
 }

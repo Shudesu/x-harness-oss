@@ -1,7 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { createRequire } from 'node:module';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -10,45 +8,45 @@ import { postToolDefs } from './tools/posts.js';
 import { engagementToolDefs } from './tools/engagement.js';
 import { userToolDefs } from './tools/users.js';
 import { dmToolDefs } from './tools/dm.js';
-import { gateToolDefs } from './tools/gates.js';
+import { gateToolDefs, externalSourceToolDefs } from './tools/gates.js';
 import { stepToolDefs } from './tools/steps.js';
 import { analyticsToolDefs } from './tools/analytics.js';
 import { staffToolDefs } from './tools/staff.js';
 import { campaignToolDefs } from './tools/campaign.js';
 import { usageToolDefs } from './tools/usage.js';
-
-function readPackageVersion(): string {
-  try {
-    const here = dirname(fileURLToPath(import.meta.url));
-    // dist/index.js → ../package.json (also resolves when run from src via tsx)
-    const pkg = JSON.parse(
-      readFileSync(join(here, '..', 'package.json'), 'utf-8'),
-    ) as { version?: string };
-    return pkg.version ?? '0.0.0';
-  } catch {
-    return '0.0.0';
-  }
-}
+import { articleToolDefs } from './tools/articles.js';
+import { scrapeToolDefs } from './tools/scrape.js';
+import { growthToolDefs } from './tools/growth.js';
+import { scrapeUserPosts, scrapeSearch, scrapeUser, scrapePost } from './scraper.js';
+import { loadImageSource } from './media.js';
 
 const API_URL = process.env.X_HARNESS_API_URL ?? 'http://localhost:8787';
 const API_KEY = process.env.X_HARNESS_API_KEY ?? '';
 
 const client = new XHarnessClient(API_URL, API_KEY);
 
+const aiToolDefs=['digest','research','drafts','triage','best-times'].map(feature=>({name:`ai_${feature.replace('-','_')}`,description:`Grok ${feature} (optional BYO key; budget applies, never sends posts)`,inputSchema:{type:'object' as const,properties:{xAccountId:{type:'string'},theme:{type:'string'},handles:{type:'array',items:{type:'string'},maxItems:20},keywords:{type:'array',items:{type:'string'}},tweetIds:{type:'array',items:{type:'string'},maxItems:100},days:{type:'integer',minimum:1,maximum:30}},required:['xAccountId']}}));
 const allTools = [
+  ...aiToolDefs,
   ...postToolDefs,
   ...engagementToolDefs,
   ...userToolDefs,
   ...dmToolDefs,
   ...gateToolDefs,
+  ...externalSourceToolDefs,
   ...stepToolDefs,
   ...analyticsToolDefs,
   ...staffToolDefs,
   ...campaignToolDefs,
   ...usageToolDefs,
+  ...articleToolDefs,
+  ...(process.env.X_HARNESS_ENABLE_SCRAPER === 'true' ? scrapeToolDefs : []),
+  ...growthToolDefs,
 ];
 
-const server = new Server({ name: 'x-harness', version: readPackageVersion() }, { capabilities: { tools: {} } });
+const pkgVersion: string = createRequire(import.meta.url)('../package.json').version;
+
+const server = new Server({ name: 'x-harness', version: pkgVersion }, { capabilities: { tools: {} } });
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: allTools }));
 
@@ -56,6 +54,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
   const a = (args ?? {}) as Record<string, any>;
   try {
+    if(name.startsWith('ai_')) {
+      if(!aiToolDefs.some(t=>t.name===name)) throw new Error('Unknown AI tool');
+      const result=await client.post(`/api/ai/${name.slice(3).replace('_','-')}`,a);
+      return {content:[{type:'text',text:JSON.stringify(result)}]};
+    }
+    if(name.startsWith('scrape_') && process.env.X_HARNESS_ENABLE_SCRAPER !== 'true') throw new Error('Scraper is disabled; use ai_research');
     let result: any;
     switch (name) {
       case 'create_post':
@@ -65,7 +69,37 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           ...(a.replyToTweetId ? { replyToTweetId: a.replyToTweetId } : {}),
           ...(a.quoteTweetId ? { quoteTweetId: a.quoteTweetId } : {}),
           ...(a.mediaIds ? { mediaIds: a.mediaIds } : {}),
+          ...(a.paidPartnership ? { paidPartnership: true } : {}),
         });
+        break;
+      case 'upload_image': {
+        const media = await loadImageSource(a.source);
+        const form = new FormData();
+        form.set('xAccountId', a.xAccountId);
+        if (a.mediaCategory) form.set('mediaCategory', a.mediaCategory);
+        form.set('file', new Blob([media.data], { type: media.contentType }), media.filename);
+        result = await client.postForm('/api/media/upload', form);
+        break;
+      }
+      case 'create_article':
+        result = await client.post('/api/articles/draft', {
+          xAccountId: a.xAccountId,
+          title: a.title,
+          body: a.body,
+          ...(a.coverMediaId ? { coverMediaId: a.coverMediaId } : {}),
+        });
+        break;
+      case 'publish_article':
+        result = await client.post(`/api/articles/${encodeURIComponent(a.articleId)}/publish`, { xAccountId: a.xAccountId });
+        break;
+      case 'search_news':
+        result = await client.get(`/api/news/search?query=${encodeURIComponent(a.query)}${a.maxResults ? `&maxResults=${a.maxResults}` : ''}${a.xAccountId ? `&xAccountId=${encodeURIComponent(a.xAccountId)}` : ''}`);
+        break;
+      case 'get_news':
+        result = await client.get(`/api/news/${encodeURIComponent(a.newsId)}${a.xAccountId ? `?xAccountId=${encodeURIComponent(a.xAccountId)}` : ''}`);
+        break;
+      case 'get_activity_events':
+        result = await client.get(`/api/xaa/events?${a.eventType ? `eventType=${encodeURIComponent(a.eventType)}&` : ''}${a.limit ? `limit=${a.limit}` : ''}`);
         break;
       case 'create_thread':
         result = await client.post('/api/posts/thread', { xAccountId: a.xAccountId, texts: a.texts });
@@ -83,10 +117,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         });
         break;
       case 'delete_post':
-        result = await client.del(`/api/posts/${a.tweetId}`);
+        result = await client.del(`/api/posts/${a.tweetId}?xAccountId=${encodeURIComponent(a.xAccountId)}`);
         break;
       case 'get_post':
-        result = await client.get(`/api/posts/${a.tweetId}`);
+        result = await client.get(`/api/posts/${encodeURIComponent(a.tweetId)}${a.xAccountId ? `?xAccountId=${encodeURIComponent(a.xAccountId)}` : ''}`);
         break;
       case 'search_posts':
         result = await client.get(`/api/posts/search?query=${encodeURIComponent(a.query)}`);
@@ -108,7 +142,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         result = await client.get(`/api/users/lookup?${a.username ? `username=${a.username}` : `userId=${a.userId}`}`);
         break;
       case 'search_users':
-        result = await client.get(`/api/users/search?query=${encodeURIComponent(a.query)}`);
+        result = await client.get(`/api/users/search?q=${encodeURIComponent(a.query)}`);
         break;
       case 'get_followers':
         result = await client.get(`/api/followers?xAccountId=${a.xAccountId}`);
@@ -142,6 +176,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           ...(a.expiresAfterHours !== undefined ? { expiresAfterHours: a.expiresAfterHours } : {}),
         });
         break;
+      case 'external_gate_sources':
+        result=await client.get('/api/integrations/agent-source/gates');break;
+      case 'external_gate_scan_start':
+        if(!/^[a-zA-Z0-9_-]{1,128}$/.test(a.gateId??''))throw new Error('invalid_gate');
+        result=await client.post(`/api/integrations/agent-source/${a.gateId}/scan`,{});break;
+      case 'external_gate_page_import': {
+        if(!/^[a-zA-Z0-9_-]{1,128}$/.test(a.gateId??''))throw new Error('invalid_gate');
+        const {gateId,...page}=a;result=await client.post(`/api/integrations/agent-source/${gateId}/page`,page);break;
+      }
       case 'list_engagement_gates':
         result = await client.get('/api/engagement-gates');
         break;
@@ -167,7 +210,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         result = await client.get(`/api/step-sequences${a.xAccountId ? `?xAccountId=${a.xAccountId}` : ''}`);
         break;
       case 'get_post_metrics':
-        result = await client.get(`/api/posts/${a.tweetId}/metrics`);
+        result = await client.get(`/api/posts/${encodeURIComponent(a.tweetId)}/metrics${a.xAccountId ? `?xAccountId=${encodeURIComponent(a.xAccountId)}` : ''}`);
         break;
       case 'get_gate_analytics':
         result = await client.get(`/api/engagement-gates/${a.gateId}/analytics`);
@@ -194,29 +237,32 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case 'delete_staff':
         result = await client.del(`/api/staff/${encodeURIComponent(a.id)}`);
         break;
-      case 'create_campaign': {
-        const conditions = a.conditions ?? {};
-        const gatePayload: Record<string, any> = {
-          xAccountId: a.xAccountId,
-          postId: a.postId,
-          triggerType: 'reply',
-          actionType: 'verify_only',
-          template: '',
-          ...(conditions.requireLike !== undefined ? { requireLike: conditions.requireLike } : {}),
-          ...(conditions.requireRepost !== undefined ? { requireRepost: conditions.requireRepost } : {}),
-          ...(a.lineHarnessUrl ? { lineHarnessUrl: a.lineHarnessUrl } : {}),
-          ...(a.lineHarnessApiKey ? { lineHarnessApiKey: a.lineHarnessApiKey } : {}),
-          ...(a.formId ? { formId: a.formId } : {}),
-          ...(a.ref ? { ref: a.ref } : {}),
+      case 'get_campaign_digest':
+        result = await client.get(`/api/campaigns/${encodeURIComponent(a.gateId)}/digest`);
+        break;
+      case 'get_campaign_status':
+        result = await client.get(`/api/campaigns/${encodeURIComponent(a.gateId)}/status`);
+        break;
+      case 'get_cost_forecast': {
+        const forecast = await client.get('/api/usage/spend');
+        const query = new URLSearchParams();
+        for (const k of ['tier', 'expectedReplies', 'quota', 'verifyFollow', 'days'])
+          if (a[k] !== undefined) query.set(k, String(a[k]));
+        result = {
+          forecast,
+          ...(query.size ? { estimate: await client.get('/api/campaigns/estimate?' + query) } : {}),
         };
-        const gate = await client.post<{ id: string }>('/api/engagement-gates', gatePayload);
-        const lineBase = (a.lineHarnessUrl || process.env.LINE_HARNESS_URL || '').replace(/\/$/, '');
-        const campaignLink = a.ref && lineBase
-          ? `${lineBase}/r/${encodeURIComponent(a.ref)}${a.formId ? `?form=${encodeURIComponent(a.formId)}` : ''}`
-          : null;
-        result = { gate, campaignLink };
         break;
       }
+      case 'draft_campaign':
+        result = await client.post('/api/campaigns/draft', a);
+        break;
+      case 'create_campaign':
+        result=await client.post('/api/campaigns',{...a,mode:'line_first'});
+        break;
+      case 'get_gate_funnel':
+        result=await client.get(`/api/engagement-gates/${encodeURIComponent(a.gateId)}/funnel`);
+        break;
       case 'get_usage_summary': {
         const qs = new URLSearchParams();
         if (a.xAccountId) qs.set('xAccountId', a.xAccountId);
@@ -241,6 +287,58 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         result = await client.get(`/api/usage/by-gate${qs.toString() ? `?${qs}` : ''}`);
         break;
       }
+      case 'scrape_user_posts':
+        result = await scrapeUserPosts({ handle: a.handle, limit: a.limit });
+        break;
+      case 'scrape_search':
+        result = await scrapeSearch({ query: a.query, type: a.type, lang: a.lang, minLikes: a.minLikes, limit: a.limit });
+        break;
+      case 'scrape_post':
+        result = await scrapePost(a.urlOrId);
+        break;
+      case 'scrape_user':
+        result = await scrapeUser({ handle: a.handle });
+        break;
+      case 'add_growth_source':
+        result = await client.post('/api/growth/sources', {
+          sourceTweetId: a.sourceTweetId,
+          author: a.author,
+          textEn: a.textEn,
+          textJa: a.textJa,
+          ...(a.summaryJa ? { summaryJa: a.summaryJa } : {}),
+          ...(a.suggestedQuoteText ? { suggestedQuoteText: a.suggestedQuoteText } : {}),
+          ...(a.videoUrl ? { videoUrl: a.videoUrl } : {}),
+          ...(a.views != null ? { views: a.views } : {}),
+          ...(a.likes != null ? { likes: a.likes } : {}),
+          ...(a.theme ? { theme: a.theme } : {}),
+          ...(a.transcript ? { transcript: a.transcript } : {}),
+        });
+        break;
+      case 'list_growth_sources':
+        result = await client.get(`/api/growth/sources${a.status ? `?status=${encodeURIComponent(a.status)}` : ''}`);
+        break;
+      case 'save_growth_article':
+        result = await client.post('/api/growth/articles', {
+          xAccountId: a.xAccountId,
+          title: a.title,
+          bodyMd: a.bodyMd,
+          ...(a.imageUrl ? { imageUrl: a.imageUrl } : {}),
+          ...(a.theme ? { theme: a.theme } : {}),
+          ...(a.sourceTweetIds ? { sourceTweetIds: a.sourceTweetIds } : {}),
+        });
+        break;
+      case 'list_growth_articles':
+        result = await client.get(`/api/growth/articles${a.status ? `?status=${encodeURIComponent(a.status)}` : ''}`);
+        break;
+      case 'add_growth_draft':
+        result = await client.post('/api/growth/drafts', {
+          xAccountId: a.xAccountId,
+          type: a.type,
+          text: a.text,
+          scheduledAt: a.scheduledAt,
+          ...(a.quoteTweetId ? { quoteTweetId: a.quoteTweetId } : {}),
+        });
+        break;
       default:
         return { content: [{ type: 'text' as const, text: `Unknown tool: ${name}` }], isError: true };
     }

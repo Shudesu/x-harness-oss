@@ -2,11 +2,16 @@
 
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { api } from '@/lib/api'
-import type { TweetHistory, ScheduledPost } from '@/lib/api'
+import type { TweetHistory } from '@/lib/api'
 import Header from '@/components/layout/header'
+import ApiCostGate from '@/components/api-cost-gate'
 import { useCurrentAccountId } from '@/hooks/use-selected-account'
+import { Tabs } from '@cloudflare/kumo/components/tabs'
+import { Surface } from '@cloudflare/kumo/components/surface'
+import ScheduledQueue from '@/components/scheduled-queue'
+import { weightedLength, endsWithStatusUrl } from '@/lib/weighted-length'
 
-type Tab = 'immediate' | 'scheduled'
+type Tab = 'immediate' | 'scheduled' | 'queue'
 
 const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp']
 const ALLOWED_VIDEO_TYPES = ['video/mp4']
@@ -19,22 +24,38 @@ function formatDate(iso: string) {
   })
 }
 
+let mediaIdCounter = 0
+
 interface MediaFile {
+  id: string
   file: File
   previewUrl: string
   type: 'image' | 'video'
 }
 
-function CharCounter({ length, limit }: { length: number; limit: number }) {
+// X's weighted count (日本語・絵文字=2, URL=23). Never cut the text in the
+// textarea: a hard maxLength silently dropped the end of long posts.
+function CharCounter({ text, limit, planKnown }: { text: string; limit: number; planKnown: boolean }) {
+  const length = weightedLength(text)
   const pct = limit > 0 ? length / limit : 0
   const color =
     pct >= 1 ? 'text-red-500 font-semibold' :
     pct >= 0.9 ? 'text-yellow-500 font-semibold' :
     'text-gray-400'
   return (
-    <p className={`text-xs text-right mt-0.5 ${color}`}>
-      {length}/{limit}
-    </p>
+    <div className="mt-0.5 text-right">
+      <p className={`text-xs ${color}`} title="日本語・全角・絵文字=2、URL=23 で数えています">
+        {length}/{limit}
+        {length > limit && (!planKnown
+          ? '（280字超。X Premium のアカウントなら送信できます）'
+          : limit <= 280
+            ? '（280字を超えています。X Premium ではないため送信できません）'
+            : '（上限を超えています）')}
+      </p>
+      {endsWithStatusUrl(text) && (
+        <p className="text-xs text-kumo-warning">最後の行のポストURLは、Xでは引用カードになり本文から消えて見えます</p>
+      )}
+    </div>
   )
 }
 
@@ -43,10 +64,18 @@ export default function PostsPage() {
 
   // Tab
   const [tab, setTab] = useState<Tab>('immediate')
+  // Deep link: /posts?tab=queue (dashboard banner) opens the queue directly.
+  useEffect(() => {
+    const t = new URLSearchParams(window.location.search).get('tab')
+    if (t === 'queue' || t === 'scheduled') setTab(t)
+  }, [])
 
   // Subscription / char limit
   const [charLimit, setCharLimit] = useState(280)
   const [subscriptionType, setSubscriptionType] = useState('')
+  // Account the loaded plan belongs to. Until the selected account's plan is
+  // known, over-280 text is not blocked here — the worker checks the real plan.
+  const [planAccountId, setPlanAccountId] = useState('')
 
   // Immediate post form
   const [immTexts, setImmTexts] = useState([''])
@@ -69,16 +98,26 @@ export default function PostsPage() {
   const [schSuccess, setSchSuccess] = useState('')
 
   // Scheduled posts list
-  const [scheduled, setScheduled] = useState<ScheduledPost[]>([])
-  const [scheduledLoading, setScheduledLoading] = useState(false)
-  const [cancellingId, setCancellingId] = useState<string | null>(null)
+  const [queueRefresh, setQueueRefresh] = useState(0)
+  const [immReplyId, setImmReplyId] = useState('')
 
   // History
   const [history, setHistory] = useState<TweetHistory[]>([])
-  const [historyLoading, setHistoryLoading] = useState(true)
+  // Account id the currently displayed history rows belong to. Used to bind
+  // each row to its source account so an in-flight account switch (where
+  // selectedAccountId has already changed but loadHistory hasn't refreshed
+  // the list yet) can't delete the wrong account's tweet.
+  const [historyAccountId, setHistoryAccountId] = useState<string>('')
+  // Mirror of historyAccountId so loadHistory can read the *latest* binding
+  // when its async fetch resolves, without taking historyAccountId as a
+  // dependency (which would recreate loadHistory and double-trigger the
+  // mount/account-switch effect).
+  const historyAccountIdRef = useRef<string>('')
+  const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState('')
   const [nextCursor, setNextCursor] = useState<string | undefined>(undefined)
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set())
+  const [deletingIds, setDeletingIds] = useState<Set<string>>(new Set())
 
   const loadSubscription = useCallback(async (accountId: string) => {
     if (!accountId) return
@@ -87,26 +126,41 @@ export default function PostsPage() {
       if (res.success) {
         setCharLimit(res.data.charLimit)
         setSubscriptionType(res.data.subscriptionType)
+        setPlanAccountId(accountId)
       }
     } catch {
-      // fall back to 280
+      // fall back to 280 (display only; plan unknown)
       setCharLimit(280)
       setSubscriptionType('')
+      setPlanAccountId('')
     }
   }, [])
 
   const loadHistory = useCallback(async (cursor?: string, accountId?: string) => {
+    const effectiveAccountId = accountId || selectedAccountId || ''
     setHistoryLoading(true)
     setHistoryError('')
     try {
-      const res = await api.posts.history({ xAccountId: accountId || selectedAccountId || undefined, limit: 20, cursor })
+      const res = await api.posts.history({ xAccountId: effectiveAccountId || undefined, limit: 20, cursor })
       if (res.success) {
         if (cursor) {
+          // Drop stale paginated responses if the binding has shifted to
+          // another account between dispatch and resolution. Read from the
+          // ref so we always see the *latest* binding rather than the value
+          // captured when this loadHistory closure was created.
+          if (effectiveAccountId !== historyAccountIdRef.current) {
+            return
+          }
           setHistory((prev) => [...prev, ...res.data.items])
+          setNextCursor(res.data.nextCursor)
         } else {
           setHistory(res.data.items)
+          // Reset binding only on a fresh (non-paginated) load — pagination
+          // appends rows that belong to the same account as the first page.
+          historyAccountIdRef.current = effectiveAccountId
+          setHistoryAccountId(effectiveAccountId)
+          setNextCursor(res.data.nextCursor)
         }
-        setNextCursor(res.data.nextCursor)
       } else {
         setHistoryError('投稿履歴の読み込みに失敗しました')
       }
@@ -117,30 +171,50 @@ export default function PostsPage() {
     }
   }, [selectedAccountId])
 
-  const loadScheduled = useCallback(async () => {
-    setScheduledLoading(true)
-    try {
-      const res = await api.posts.listScheduled()
-      if (res.success) setScheduled(res.data)
-    } catch {
-      // silently fail
-    } finally {
-      setScheduledLoading(false)
+  const handleDeletePost = useCallback(async (tweetId: string, preview: string) => {
+    // Bind to historyAccountId (the account these rows were loaded for), not
+    // selectedAccountId — these can drift mid-account-switch and we'd otherwise
+    // send the wrong credentials for the visible row.
+    if (!historyAccountId) {
+      alert('アカウントが選択されていません')
+      return
     }
-  }, [])
+    if (!confirm(`この投稿を削除しますか？\n\n「${preview.length > 60 ? preview.slice(0, 60) + '…' : preview}」\n\nXからも完全に削除されます。元には戻せません。`)) {
+      return
+    }
+    setDeletingIds((prev) => new Set(prev).add(tweetId))
+    try {
+      const res = await api.posts.delete(tweetId, historyAccountId)
+      if (res.success) {
+        // Refresh from cursor=undefined (first page) instead of just filtering
+        // out the row. Filtering would leave nextCursor stale: deleting the
+        // last visible row on a multi-page history would hit the empty-state
+        // branch and hide the 次へ button, stranding older tweets behind a
+        // cursor the user can no longer reach.
+        await loadHistory(undefined, historyAccountId)
+      } else {
+        alert('削除に失敗しました: ' + ((res as { error?: string }).error ?? 'unknown'))
+      }
+    } catch (err) {
+      alert('削除に失敗しました: ' + (err instanceof Error ? err.message : String(err)))
+    } finally {
+      setDeletingIds((prev) => {
+        const next = new Set(prev)
+        next.delete(tweetId)
+        return next
+      })
+    }
+  }, [historyAccountId, loadHistory])
 
-  useEffect(() => {
+  const [fetched, setFetched] = useState(false)
+  const handleManualFetch = () => {
     if (selectedAccountId) {
+      setFetched(true)
       loadHistory(undefined, selectedAccountId)
       loadSubscription(selectedAccountId)
     }
-  }, [selectedAccountId, loadHistory, loadSubscription])
+  }
 
-  useEffect(() => {
-    if (tab === 'scheduled') {
-      loadScheduled()
-    }
-  }, [tab, loadScheduled])
 
   // Cleanup preview URLs on unmount
   useEffect(() => {
@@ -163,13 +237,13 @@ export default function PostsPage() {
       if (isVideo) {
         // Replace all with single video
         mediaFiles.forEach((m) => URL.revokeObjectURL(m.previewUrl))
-        const entry: MediaFile = { file, previewUrl: URL.createObjectURL(file), type: 'video' }
+        const entry: MediaFile = { id: `media-${++mediaIdCounter}`, file, previewUrl: URL.createObjectURL(file), type: 'video' }
         setMediaFiles([entry])
         if (fileInputRef.current) fileInputRef.current.value = ''
         return
       }
 
-      newMedia.push({ file, previewUrl: URL.createObjectURL(file), type: 'image' })
+      newMedia.push({ id: `media-${++mediaIdCounter}`, file, previewUrl: URL.createObjectURL(file), type: 'image' })
     }
 
     setMediaFiles((prev) => {
@@ -202,10 +276,18 @@ export default function PostsPage() {
     }
   }
 
+  const planKnown = !!subscriptionType && subscriptionType !== 'Unknown' && planAccountId === selectedAccountId
+  const displayLimit = planKnown ? charLimit : 280
+
   const handleImmediatePost = async (e: React.FormEvent) => {
     e.preventDefault()
     const texts = immTexts.filter((t) => t.trim())
     if (!selectedAccountId || texts.length === 0) return
+    const tooLong = planKnown ? texts.findIndex((t) => weightedLength(t) > charLimit) : -1
+    if (tooLong >= 0) {
+      setImmError(`${texts.length > 1 ? `${tooLong + 1}件目: ` : ''}本文が${weightedLength(texts[tooLong])}字（日本語=2・URL=23で換算）で上限${charLimit}字を超えています`)
+      return
+    }
     setImmPosting(true)
     setImmError('')
     setImmSuccess('')
@@ -217,17 +299,19 @@ export default function PostsPage() {
           xAccountId: selectedAccountId,
           text: texts[0],
           ...(immQuoteMode && immQuoteId.trim() ? { quoteTweetId: immQuoteId.trim() } : {}),
+          ...(immReplyId.trim() ? { replyToTweetId: immReplyId.trim() } : {}),
           ...(mediaIds.length > 0 ? { mediaIds } : {}),
         })
         if (res.success) {
           setImmTexts([''])
           setImmQuoteId('')
           setImmQuoteMode(false)
+          setImmReplyId('')
           setMediaFiles([])
-          setImmSuccess('投稿しました')
+          setImmSuccess(['投稿しました', ...(res.warnings ?? [])].join(' ／ '))
           loadHistory()
         } else {
-          setImmError('投稿に失敗しました')
+          setImmError(res.error ?? '投稿に失敗しました')
         }
       } else {
         const res = await api.posts.thread({
@@ -241,11 +325,12 @@ export default function PostsPage() {
           setImmSuccess(`${texts.length}件のスレッドを投稿しました`)
           loadHistory()
         } else {
-          setImmError('スレッド投稿に失敗しました')
+          setImmError(res.error ?? 'スレッド投稿に失敗しました')
         }
       }
-    } catch {
-      setImmError('投稿に失敗しました')
+    } catch (err) {
+      // The worker's TEXT_TOO_LONG message says why — show it.
+      setImmError(err instanceof Error && err.message ? err.message : '投稿に失敗しました')
     } finally {
       setImmPosting(false)
     }
@@ -254,6 +339,10 @@ export default function PostsPage() {
   const handleSchedule = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!selectedAccountId || !schText.trim() || !schAt) return
+    if (planKnown && weightedLength(schText.trim()) > charLimit) {
+      setSchError(`本文が${weightedLength(schText.trim())}字（日本語=2・URL=23で換算）で上限${charLimit}字を超えています`)
+      return
+    }
     setSchCreating(true)
     setSchError('')
     setSchSuccess('')
@@ -266,28 +355,15 @@ export default function PostsPage() {
       if (res.success) {
         setSchText('')
         setSchAt('')
-        setSchSuccess('スケジュールしました')
-        loadScheduled()
+        setSchSuccess(['予約しました。「予約・失敗」タブで確認できます', ...(res.warnings ?? [])].join(' ／ '))
+        setQueueRefresh((n) => n + 1)
       } else {
         setSchError(res.error ?? 'エラーが発生しました')
       }
-    } catch {
-      setSchError('スケジュールに失敗しました')
+    } catch (err) {
+      setSchError(err instanceof Error && err.message ? err.message : '予約に失敗しました')
     } finally {
       setSchCreating(false)
-    }
-  }
-
-  const handleCancel = async (id: string) => {
-    if (!confirm('この投稿をキャンセルしますか？')) return
-    setCancellingId(id)
-    try {
-      await api.posts.cancel(id)
-      loadScheduled()
-    } catch {
-      // silently fail
-    } finally {
-      setCancellingId(null)
     }
   }
 
@@ -311,32 +387,27 @@ export default function PostsPage() {
 
   return (
     <div>
-      <Header title="投稿管理" description="即時投稿・予約投稿・履歴" />
+      <Header title="投稿・予約" description="今すぐ投稿・予約・失敗した予約の再キュー・履歴" />
 
-      {/* Top section: tabs */}
-      <div className="bg-white rounded-lg shadow-sm border border-gray-200 mb-6">
-        {/* Tab header */}
-        <div className="flex border-b border-gray-200">
-          <button
-            onClick={() => setTab('immediate')}
-            className={`px-5 py-3 text-sm font-medium transition-colors border-b-2 -mb-px ${
-              tab === 'immediate'
-                ? 'border-blue-500 text-blue-600'
-                : 'border-transparent text-gray-500 hover:text-gray-700'
-            }`}
-          >
-            新規投稿
-          </button>
-          <button
-            onClick={() => setTab('scheduled')}
-            className={`px-5 py-3 text-sm font-medium transition-colors border-b-2 -mb-px ${
-              tab === 'scheduled'
-                ? 'border-blue-500 text-blue-600'
-                : 'border-transparent text-gray-500 hover:text-gray-700'
-            }`}
-          >
-            予約投稿
-          </button>
+      {!fetched && !historyLoading && (
+        <div className="mb-4">
+          <ApiCostGate onFetch={handleManualFetch} loading={historyLoading} description="投稿履歴・サブスクリプション情報を X API から取得します（$0.005 × 2回）" />
+        </div>
+      )}
+
+      {/* Sub-sections are tabs inside the page (single sidebar navigation) */}
+      <Surface className="mb-6 overflow-hidden rounded-xl">
+        <div className="border-b border-kumo-line px-4 pt-2">
+          <Tabs
+            variant="underline"
+            value={tab}
+            onValueChange={(v) => setTab(v as Tab)}
+            tabs={[
+              { value: 'immediate', label: '今すぐ投稿' },
+              { value: 'scheduled', label: '予約する' },
+              { value: 'queue', label: '予約・失敗' },
+            ]}
+          />
         </div>
 
         <div className="p-5">
@@ -374,81 +445,78 @@ export default function PostsPage() {
                     placeholder="ツイートの内容を入力..."
                     required
                     rows={3}
-                    maxLength={charLimit}
                     className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none"
                   />
-                  <CharCounter length={text.length} limit={charLimit} />
+                  <CharCounter text={text} limit={displayLimit} planKnown={planKnown} />
                 </div>
               ))}
 
-              {/* Media attachment (only for single tweets) */}
-              {immTexts.length === 1 && (
-                <div>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept={[...ALLOWED_IMAGE_TYPES, ...ALLOWED_VIDEO_TYPES].join(',')}
-                    multiple
-                    onChange={handleFileSelect}
-                    className="hidden"
-                  />
-                  {canAddMedia && (
-                    <button
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      className="inline-flex items-center gap-1.5 text-sm text-gray-600 border border-gray-300 rounded-lg px-3 py-1.5 hover:bg-gray-50 transition-colors"
-                    >
-                      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
-                      </svg>
-                      画像/動画を添付
-                      <span className="text-xs text-gray-400">
-                        ({mediaFiles.length}/{MAX_IMAGES})
-                      </span>
-                    </button>
-                  )}
+              {/* Media attachment (attached to first tweet in thread) */}
+              <div>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept={[...ALLOWED_IMAGE_TYPES, ...ALLOWED_VIDEO_TYPES].join(',')}
+                  multiple
+                  onChange={handleFileSelect}
+                  className="hidden"
+                />
+                {canAddMedia && (
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 text-sm text-gray-600 border border-gray-300 rounded-lg px-3 py-1.5 hover:bg-gray-50 transition-colors"
+                  >
+                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                    </svg>
+                    画像/動画を添付{immTexts.length > 1 && '（1つ目のツイート）'}
+                    <span className="text-xs text-gray-400">
+                      ({mediaFiles.length}/{MAX_IMAGES})
+                    </span>
+                  </button>
+                )}
 
-                  {/* Media previews */}
-                  {mediaFiles.length > 0 && (
-                    <div className="flex flex-wrap gap-2 mt-2">
-                      {mediaFiles.map((m, idx) => (
-                        <div key={idx} className="relative group">
-                          {m.type === 'image' ? (
-                            <img
-                              src={m.previewUrl}
-                              alt=""
-                              className="w-20 h-20 object-cover rounded-lg border border-gray-200"
-                            />
-                          ) : (
-                            <video
-                              src={m.previewUrl}
-                              className="w-20 h-20 object-cover rounded-lg border border-gray-200"
-                            />
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => removeMedia(idx)}
-                            className="absolute -top-1.5 -right-1.5 w-5 h-5 bg-gray-700 text-white rounded-full text-xs flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity hover:bg-red-600"
-                          >
-                            ×
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                {/* Media previews */}
+                {mediaFiles.length > 0 && (
+                  <div className="flex flex-wrap gap-2 mt-2">
+                    {mediaFiles.map((m, idx) => (
+                      <div key={m.id} className="relative group">
+                        {m.type === 'image' ? (
+                          <img
+                            src={m.previewUrl}
+                            alt=""
+                            className="w-20 h-20 object-cover rounded-lg border border-gray-200"
+                          />
+                        ) : (
+                          <video
+                            src={m.previewUrl}
+                            className="w-20 h-20 object-cover rounded-lg border border-gray-200"
+                          />
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => removeMedia(idx)}
+                          className="absolute -top-1.5 -right-1.5 w-5 h-5 bg-gray-700 text-white rounded-full text-xs flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity hover:bg-red-600"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
-                  {/* Upload progress indicator */}
-                  {uploading && (
-                    <div className="mt-2 flex items-center gap-2 text-xs text-blue-600">
-                      <svg className="w-3 h-3 animate-spin" fill="none" viewBox="0 0 24 24">
-                        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z" />
-                      </svg>
-                      メディアをアップロード中...
-                    </div>
-                  )}
-                </div>
-              )}
+                {/* Upload progress indicator */}
+                {uploading && (
+                  <div className="mt-2 flex items-center gap-2 text-xs text-blue-600">
+                    <svg className="w-3 h-3 animate-spin" fill="none" viewBox="0 0 24 24">
+                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z" />
+                    </svg>
+                    メディアをアップロード中...
+                  </div>
+                )}
+              </div>
 
               {/* Quote RT toggle (only for single tweets) */}
               {immTexts.length === 1 && (
@@ -471,6 +539,18 @@ export default function PostsPage() {
                       className="mt-2 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
                     />
                   )}
+                  {immQuoteMode && <p className="mt-1 text-xs text-kumo-subtle">他人のポストは、本文の最後にポストURLを付けて送ります（Xの仕様で引用指定は拒否されるため）。</p>}
+                  <label className="mt-3 block text-xs font-medium text-gray-600">
+                    返信先ポストID（任意）
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={immReplyId}
+                      onChange={(e) => setImmReplyId(e.target.value)}
+                      placeholder="返信する場合だけ入力"
+                      className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </label>
                 </div>
               )}
 
@@ -524,10 +604,9 @@ export default function PostsPage() {
                     placeholder="ツイートの内容を入力..."
                     required
                     rows={4}
-                    maxLength={280}
                     className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none"
                   />
-                  <CharCounter length={schText.length} limit={280} />
+                  <CharCounter text={schText} limit={displayLimit} planKnown={planKnown} />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-gray-600 mb-1">
@@ -564,68 +643,16 @@ export default function PostsPage() {
                 </div>
               </form>
 
-              {/* Scheduled list */}
-              <div>
-                <h3 className="text-sm font-semibold text-gray-700 mb-3">スケジュール済み</h3>
-                {scheduledLoading ? (
-                  <div className="space-y-2">
-                    {[...Array(3)].map((_, i) => (
-                      <div key={i} className="h-10 bg-gray-100 rounded animate-pulse" />
-                    ))}
-                  </div>
-                ) : scheduled.length === 0 ? (
-                  <p className="text-sm text-gray-400">スケジュール投稿がありません</p>
-                ) : (
-                  <div className="bg-gray-50 rounded-lg border border-gray-200 overflow-hidden">
-                    <table className="w-full min-w-[500px] text-sm">
-                      <thead>
-                        <tr className="bg-gray-100 border-b border-gray-200">
-                          <th className="px-4 py-2 text-left text-xs font-semibold text-gray-500">内容</th>
-                          <th className="px-4 py-2 text-left text-xs font-semibold text-gray-500">投稿日時</th>
-                          <th className="px-4 py-2 text-left text-xs font-semibold text-gray-500">状態</th>
-                          <th className="px-4 py-2 text-right text-xs font-semibold text-gray-500">操作</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-gray-100">
-                        {scheduled.map((p) => (
-                          <tr key={p.id} className="hover:bg-white transition-colors">
-                            <td className="px-4 py-2 text-gray-700 max-w-xs">
-                              <p className="truncate">{p.text}</p>
-                            </td>
-                            <td className="px-4 py-2 text-gray-500 whitespace-nowrap text-xs">
-                              {formatDate(p.scheduledAt)}
-                            </td>
-                            <td className="px-4 py-2">
-                              <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${
-                                p.status === 'scheduled' ? 'bg-blue-100 text-blue-700' :
-                                p.status === 'posted' ? 'bg-green-100 text-green-700' :
-                                'bg-red-100 text-red-700'
-                              }`}>
-                                {p.status === 'scheduled' ? '予約中' : p.status === 'posted' ? '投稿済' : '失敗'}
-                              </span>
-                            </td>
-                            <td className="px-4 py-2 text-right">
-                              {p.status === 'scheduled' && (
-                                <button
-                                  onClick={() => handleCancel(p.id)}
-                                  disabled={cancellingId === p.id}
-                                  className="text-xs text-red-500 hover:text-red-600 px-3 py-1 rounded-md border border-red-100 hover:border-red-200 disabled:opacity-50 transition-colors"
-                                >
-                                  {cancellingId === p.id ? 'キャンセル中...' : 'キャンセル'}
-                                </button>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
+            </div>
+          )}
+
+          {tab === 'queue' && (
+            <div className="-m-5">
+              <ScheduledQueue accountId={selectedAccountId} refreshKey={queueRefresh} />
             </div>
           )}
         </div>
-      </div>
+      </Surface>
 
       {/* History section */}
       <div className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
@@ -701,14 +728,24 @@ export default function PostsPage() {
                             {formatDate(tweet.created_at)}
                           </td>
                           <td className="px-4 py-3 text-right">
-                            {truncated && (
+                            <div className="flex items-center justify-end gap-3">
+                              {truncated && (
+                                <button
+                                  onClick={() => toggleExpanded(tweet.id)}
+                                  className="text-xs text-blue-500 hover:text-blue-700"
+                                >
+                                  {isExpanded ? '折りたたむ' : '展開'}
+                                </button>
+                              )}
                               <button
-                                onClick={() => toggleExpanded(tweet.id)}
-                                className="text-xs text-blue-500 hover:text-blue-700"
+                                onClick={() => handleDeletePost(tweet.id, tweet.text)}
+                                disabled={deletingIds.has(tweet.id) || historyAccountId !== selectedAccountId || historyLoading}
+                                className="text-xs text-red-500 hover:text-red-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                                title={historyAccountId !== selectedAccountId ? '別アカウントの履歴を読み込み中…' : 'この投稿をXから削除'}
                               >
-                                {isExpanded ? '折りたたむ' : '展開'}
+                                {deletingIds.has(tweet.id) ? '削除中…' : '削除'}
                               </button>
-                            )}
+                            </div>
                           </td>
                         </tr>
                       </>
