@@ -18,6 +18,7 @@ Options:
   --repo-dir <path>    Use an existing checkout of x-harness-oss instead of
                        cloning to ~/.x-harness. Write a path that starts
                        with a dash as ./-name.
+  --enable-scraper     Opt in to scraper installation during setup.
   -h, --help           Show this help and exit.
   -v, -V, --version    Print the version and exit.
 

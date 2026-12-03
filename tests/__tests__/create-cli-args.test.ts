@@ -8,6 +8,11 @@ describe('create-x-harness arguments', () => {
     expect(parseArgs(['setup', '--repo-dir', './fork'])).toMatchObject({ repoDir: resolve('./fork'), error: null });
   });
 
+  it('keeps accepting the documented --enable-scraper opt-in', () => {
+    expect(parseArgs(['--enable-scraper'])).toMatchObject({ command: 'setup', error: null });
+    expect(parseArgs(['setup', '--enable-scraper', '--repo-dir', './fork'])).toMatchObject({ repoDir: resolve('./fork'), error: null });
+  });
+
   it('recognizes help and version flags', () => {
     for (const flag of ['-h', '--help']) expect(parseArgs([flag]).showHelp).toBe(true);
     for (const flag of ['-v', '-V', '--version']) expect(parseArgs([flag]).showVersion).toBe(true);

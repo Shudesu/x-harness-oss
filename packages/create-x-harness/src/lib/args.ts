@@ -27,6 +27,8 @@ export function parseArgs(args: string[]): ParsedArgs {
         repoDir = resolve(value);
         i++;
       }
+    } else if (arg === "--enable-scraper") {
+      // Opt-in documented in the README; runSetup reads it from process.argv.
     } else if (arg === "-h" || arg === "--help") {
       showHelp = true;
     } else if (arg === "-v" || arg === "-V" || arg === "--version") {
