@@ -11,14 +11,19 @@ packages/mcp/dist/
 .DS_Store
 .worktrees/
 
-# --- x-harness-trial で追加（2026-09-09）---
-# セットアップCLIが生成する。X APIキー・アクセストークン・Cookie等の
-# 秘密情報が平文で入るため、絶対にコミットしない。
-.x-harness-setup.json
-.x-harness-config.json
-.mcp.json
-apps/web/.env.production
+node_modules
+.env*
+!.env.example
 
-# Setup CLI が配置する生成物（本体は skills/ にある）
-.claude/
-.codex/
+.mcp.json
+.local/
+
+.x-harness-setup.json
+
+# Deployment metadata written by create-x-harness
+.x-harness-config.json
+
+# Skill copies installed by create-x-harness into the directory it is run from
+# (sources live in skills/)
+**/.claude/skills/x-growth-*/
+**/.codex/skills/x-growth-*/
