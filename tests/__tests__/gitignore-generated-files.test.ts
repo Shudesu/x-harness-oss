@@ -1,10 +1,17 @@
 import { execFileSync } from 'node:child_process';
-import { readdirSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expect, it } from 'vitest';
+import { afterAll, expect, it } from 'vitest';
 
-const root = fileURLToPath(new URL('../..', import.meta.url));
-// Check the repository's own .gitignore only, not the developer's global excludes.
+// A throwaway repository holding only the checked-in .gitignore, so that a
+// developer's .git/info/exclude or global excludes cannot make this test pass.
+const root = mkdtempSync(join(tmpdir(), 'xh-gitignore-'));
+execFileSync('git', ['init', '-q', '--template='], { cwd: root });
+copyFileSync(new URL('../../.gitignore', import.meta.url), join(root, '.gitignore'));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
 const isIgnored = (path: string) => {
   try {
     execFileSync('git', ['-c', 'core.excludesFile=/dev/null', 'check-ignore', '--no-index', '-q', path], { cwd: root });
