@@ -19,3 +19,4 @@ node_modules
 .local/
 
 .x-harness-setup.json
+.x-harness-config.json

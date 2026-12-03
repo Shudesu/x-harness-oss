@@ -52,7 +52,8 @@
   "pnpm": {
     "overrides": {
       "postcss": "^8.5.18",
-      "fflate": "^0.7.5"
+      "fflate": "^0.7.5",
+      "cross-spawn": "^7.1.0"
     },
     "patchedDependencies": {
       "satori@0.18.3": "patches/satori@0.18.3.patch"
