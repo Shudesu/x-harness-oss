@@ -12,8 +12,14 @@ const REPO_URL = "https://github.com/Shudesu/x-harness-oss.git";
  * Returns the path to the cloned repo.
  */
 export async function ensureRepo(repoDir: string | null): Promise<string> {
-  // If --repo-dir was given and has the repo, use it
-  if (repoDir && existsSync(join(repoDir, "pnpm-workspace.yaml"))) {
+  // An explicit --repo-dir is used as is. Never fall back to another checkout:
+  // setup would provision resources from code the user did not choose.
+  if (repoDir) {
+    if (!existsSync(join(repoDir, "pnpm-workspace.yaml"))) {
+      throw new Error(
+        `--repo-dir is not an x-harness-oss checkout (no pnpm-workspace.yaml): ${repoDir}`,
+      );
+    }
     return repoDir;
   }
 
