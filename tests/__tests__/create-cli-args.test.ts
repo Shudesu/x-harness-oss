@@ -24,7 +24,12 @@ describe('create-x-harness arguments', () => {
     expect(parseArgs(args).error).not.toBeNull();
   });
 
+  it('accepts a dash-prefixed directory written as a relative path', () => {
+    expect(parseArgs(['--repo-dir', './-fork'])).toMatchObject({ repoDir: resolve('-fork'), error: null });
+  });
+
   it('does not consume a flag as the repo path', () => {
     expect(parseArgs(['--repo-dir', '--help'])).toMatchObject({ repoDir: null, showHelp: true });
+    expect(parseArgs(['--bogus', '--version']).error).toBe('Unknown option: --bogus');
   });
 });

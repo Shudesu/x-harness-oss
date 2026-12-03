@@ -22,7 +22,7 @@ export function parseArgs(args: string[]): ParsedArgs {
       const value = args[i + 1];
       // Never consume a following flag as the path.
       if (!value || value.startsWith("-")) {
-        error ??= "--repo-dir requires a path";
+        error ??= "--repo-dir requires a path (write ./-name if it starts with a dash)";
       } else {
         repoDir = resolve(value);
         i++;

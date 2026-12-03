@@ -16,7 +16,8 @@ Commands:
 
 Options:
   --repo-dir <path>    Use an existing checkout of x-harness-oss instead of
-                       cloning to ~/.x-harness.
+                       cloning to ~/.x-harness. Write a path that starts
+                       with a dash as ./-name.
   -h, --help           Show this help and exit.
   -v, -V, --version    Print the version and exit.
 
@@ -41,9 +42,14 @@ function readPackageVersion(): string {
 async function main(): Promise<void> {
   const parsed = parseArgs(process.argv.slice(2));
 
-  // Handle --help / --version BEFORE touching the network or filesystem.
-  // Cloning ~/.x-harness or running wrangler auth on `--help` is a setup
-  // side-effect users don't expect.
+  // Reject invalid arguments, then handle --help / --version, all BEFORE
+  // touching the network or filesystem. Cloning ~/.x-harness or running
+  // wrangler auth on `--help` is a setup side-effect users don't expect.
+  if (parsed.error) {
+    console.error(parsed.error);
+    console.error("Run `npx create-x-harness --help` for usage.");
+    process.exit(1);
+  }
   if (parsed.showHelp) {
     process.stdout.write(HELP_TEXT);
     return;
@@ -51,11 +57,6 @@ async function main(): Promise<void> {
   if (parsed.showVersion) {
     console.log(readPackageVersion());
     return;
-  }
-  if (parsed.error) {
-    console.error(parsed.error);
-    console.error("Run `npx create-x-harness --help` for usage.");
-    process.exit(1);
   }
 
   // Ensure repo is available (clone if needed)
