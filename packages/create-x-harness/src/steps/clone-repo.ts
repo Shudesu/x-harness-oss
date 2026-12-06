@@ -1,11 +1,25 @@
 import * as p from "@clack/prompts";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { execa } from "execa";
 import { ensurePnpm, runPnpm } from "../lib/pnpm.js";
 
 const REPO_URL = "https://github.com/Shudesu/x-harness-oss.git";
+
+// Any pnpm workspace has pnpm-workspace.yaml, and sibling projects share the
+// directory layout, so identify the checkout by its own package name.
+function isXHarnessCheckout(dir: string): boolean {
+  if (!existsSync(join(dir, "pnpm-workspace.yaml"))) return false;
+  try {
+    const pkg = JSON.parse(
+      readFileSync(join(dir, "packages/db/package.json"), "utf-8"),
+    ) as { name?: string };
+    return pkg.name === "@x-harness/db";
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Clone the X Harness repo and install dependencies.
@@ -15,9 +29,9 @@ export async function ensureRepo(repoDir: string | null): Promise<string> {
   // An explicit --repo-dir is used as is. Never fall back to another checkout:
   // setup would provision resources from code the user did not choose.
   if (repoDir) {
-    if (!existsSync(join(repoDir, "pnpm-workspace.yaml"))) {
+    if (!isXHarnessCheckout(repoDir)) {
       throw new Error(
-        `--repo-dir is not an x-harness-oss checkout (no pnpm-workspace.yaml): ${repoDir}`,
+        `--repo-dir is not an x-harness-oss checkout (needs pnpm-workspace.yaml and the @x-harness/db package): ${repoDir}`,
       );
     }
     return repoDir;
