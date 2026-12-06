@@ -7,10 +7,22 @@ import { ensurePnpm, runPnpm } from "../lib/pnpm.js";
 
 const REPO_URL = "https://github.com/Shudesu/x-harness-oss.git";
 
+// What setup reads from the checkout. A missing one would otherwise surface only
+// after credentials are saved and Cloudflare resources are created.
+const REQUIRED_PATHS = [
+  "pnpm-workspace.yaml",
+  "packages/db/bootstrap/000-baseline.sql",
+  "packages/shared/package.json",
+  "packages/x-sdk/package.json",
+  "packages/mcp/package.json",
+  "apps/worker/src/index.ts",
+  "apps/web/package.json",
+];
+
 // Any pnpm workspace has pnpm-workspace.yaml, and sibling projects share the
-// directory layout, so identify the checkout by its own package name.
+// directory layout, so also identify the checkout by its own package name.
 function isXHarnessCheckout(dir: string): boolean {
-  if (!existsSync(join(dir, "pnpm-workspace.yaml"))) return false;
+  if (!REQUIRED_PATHS.every((path) => existsSync(join(dir, path)))) return false;
   try {
     const pkg = JSON.parse(
       readFileSync(join(dir, "packages/db/package.json"), "utf-8"),
@@ -31,7 +43,7 @@ export async function ensureRepo(repoDir: string | null): Promise<string> {
   if (repoDir) {
     if (!isXHarnessCheckout(repoDir)) {
       throw new Error(
-        `--repo-dir is not an x-harness-oss checkout (needs pnpm-workspace.yaml and the @x-harness/db package): ${repoDir}`,
+        `--repo-dir is not an x-harness-oss checkout (or it is incomplete or too old for this installer): ${repoDir}`,
       );
     }
     return repoDir;
