@@ -19,3 +19,11 @@ node_modules
 .local/
 
 .x-harness-setup.json
+
+# Deployment metadata written by create-x-harness
+.x-harness-config.json
+
+# Skill copies installed by create-x-harness into the directory it is run from
+# (sources live in skills/)
+**/.claude/skills/x-growth-*/
+**/.codex/skills/x-growth-*/
