@@ -12,7 +12,7 @@
     "@cloudflare/kumo": "2.15.0",
     "@phosphor-icons/react": "^2.1.10",
     "echarts": "^6.0.0",
-    "next": "^15.5.28",
+    "next": "^16.5.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "twitter-text": "3.1.0",
